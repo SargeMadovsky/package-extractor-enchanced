@@ -18,6 +18,8 @@ document.addEventListener('DOMContentLoaded', () => {
             downloadAll: "Download All (ZIP)",
             downloadCategory: "Download {0} (ZIP)",
             errorMessage: "Error processing package.",
+            unpacking: "Unpacking… {0}%",
+            zipping: "Creating ZIP… {0}%",
             invalidFile: "Please drop a .unitypackage file.",
             selectAll: "Select All",
             deselectAll: "Deselect All",
@@ -47,6 +49,8 @@ document.addEventListener('DOMContentLoaded', () => {
             downloadAll: "一括ダウンロード (ZIP)",
             downloadCategory: "{0}をダウンロード (ZIP)",
             errorMessage: "エラーが発生しました。",
+            unpacking: "展開中… {0}%",
+            zipping: "ZIPを作成中… {0}%",
             invalidFile: ".unitypackageファイルのみ対応しています。",
             selectAll: "すべて選択",
             deselectAll: "選択解除",
@@ -76,6 +80,8 @@ document.addEventListener('DOMContentLoaded', () => {
             downloadAll: "전체 다운로드 (ZIP)",
             downloadCategory: "{0} 다운로드 (ZIP)",
             errorMessage: "오류가 발생했습니다.",
+            unpacking: "압축 해제 중… {0}%",
+            zipping: "ZIP 생성 중… {0}%",
             invalidFile: ".unitypackage 파일만 지원합니다.",
             selectAll: "모두 선택",
             deselectAll: "선택 해제",
@@ -92,6 +98,7 @@ document.addEventListener('DOMContentLoaded', () => {
     let extractedFiles = {};
     let activeObjectUrls = [];
     let selectedPaths = new Set();
+    let taskRunning = false;
 
     // Drag & Shift Selection State
     let isDragging = false;
@@ -119,6 +126,8 @@ document.addEventListener('DOMContentLoaded', () => {
     const pngGridScale = document.getElementById('pngGridScale');
     const sortOrderSelect = document.getElementById('sortOrder');
     const downloadAllBtn = document.getElementById('downloadAllBtn');
+
+    const progressBar = document.getElementById('progressBar');
 
     // Selection Bar
     const selectionBar = document.getElementById('selectionBar');
@@ -148,32 +157,151 @@ document.addEventListener('DOMContentLoaded', () => {
     updateLanguage(currentLanguage);
 
     // --- Core Logic ---
-    class UnityExtractClient {
-        constructor() { }
+    // Packages can be several GB, and unpack to far more than that. Nothing here may hold a
+    // whole package, archive or asset in one buffer: data is streamed in chunks and collected
+    // in Blobs, which the browser can move from memory to disk.
 
-        async extract(arrayBuffer) {
-            if (typeof fflate === 'undefined') throw new Error("fflate missing");
-            const unzipped = fflate.gunzipSync(new Uint8Array(arrayBuffer));
-            return this.parseTarball(unzipped);
+    // Collects chunks of bytes into a Blob, keeping only a few MB in script memory.
+    class BlobWriter {
+        constructor() {
+            this.parts = [];
+            this.pending = [];
+            this.pendingSize = 0;
         }
 
-        parseTarball(data) {
-            const files = {};
-            let offset = 0;
-            while (offset < data.length) {
-                const header = data.slice(offset, offset + 512);
-                if (header.length < 512) break;
+        async write(chunk) {
+            this.pending.push(chunk);
+            this.pendingSize += chunk.length;
+            if (this.pendingSize >= BlobWriter.FLUSH_SIZE) await this.flush();
+        }
 
-                const nameBuffer = header.slice(0, 100);
-                const name = new TextDecoder().decode(nameBuffer).replace(/\0/g, '').trim();
-                const sizeBuffer = header.slice(124, 136);
-                const size = parseInt(new TextDecoder().decode(sizeBuffer).trim(), 8);
+        async flush() {
+            this.parts.push(await BlobWriter.store(this.pending));
+            this.pending = [];
+            this.pendingSize = 0;
+        }
 
-                if (isNaN(size)) break;
-                if (size > 0) files[name] = data.slice(offset + 512, offset + 512 + size);
-                offset += 512 + Math.ceil(size / 512) * 512;
+        async finish() {
+            if (this.pendingSize > 0) await this.flush();
+            return new Blob(this.parts);
+        }
+
+        // Creates a Blob and waits until the browser has really stored it, which a read proves.
+        // This keeps us from outrunning the disk, and reports a lack of space here, not later.
+        static async store(chunks) {
+            for (let attempt = 1; ; attempt++) {
+                const blob = new Blob(chunks);
+                try {
+                    await blob.slice(-1).arrayBuffer();
+                    return blob;
+                } catch (error) {
+                    // Chrome only starts moving Blobs to disk a moment after the first one is
+                    // created. Until then it refuses more than about 500 MB, so try again.
+                    if (attempt === BlobWriter.MAX_ATTEMPTS) throw error;
+                    await new Promise(resolve => setTimeout(resolve, 500));
+                }
             }
-            return this.convert(files);
+        }
+    }
+    BlobWriter.MAX_ATTEMPTS = 10;
+    BlobWriter.FLUSH_SIZE = 16 * 1024 * 1024;
+
+    // Reads exact byte counts from a stream whose chunks have arbitrary sizes.
+    class ByteReader {
+        constructor(stream) {
+            this.reader = stream.getReader();
+            this.chunk = new Uint8Array(0);
+        }
+
+        // Returns between 1 and max bytes, or null at the end of the stream.
+        async readSome(max) {
+            while (this.chunk.length === 0) {
+                const { done, value } = await this.reader.read();
+                if (done) return null;
+                this.chunk = value;
+            }
+            const result = this.chunk.subarray(0, max);
+            this.chunk = this.chunk.subarray(result.length);
+            return result;
+        }
+
+        // Passes exactly size bytes to onChunk.
+        async read(size, onChunk) {
+            while (size > 0) {
+                const chunk = await this.readSome(size);
+                if (!chunk) throw new Error('Unexpected end of package');
+                size -= chunk.length;
+                await onChunk(chunk);
+            }
+        }
+
+        // Returns a 512-byte tar header, or null if the stream ends first.
+        async readHeader() {
+            const header = new Uint8Array(512);
+            let filled = 0;
+            while (filled < 512) {
+                const chunk = await this.readSome(512 - filled);
+                if (!chunk) return null;
+                header.set(chunk, filled);
+                filled += chunk.length;
+            }
+            return header;
+        }
+    }
+
+    class UnityExtractClient {
+        // Returns { path: Blob }. onProgress receives a fraction from 0 to 1.
+        async extract(file, onProgress) {
+            let bytesRead = 0;
+            const counter = new TransformStream({
+                transform(chunk, controller) {
+                    bytesRead += chunk.length;
+                    onProgress(bytesRead / file.size);
+                    controller.enqueue(chunk);
+                }
+            });
+            const tar = file.stream()
+                .pipeThrough(counter)
+                .pipeThrough(new DecompressionStream('gzip'));
+            const reader = new ByteReader(tar);
+            try {
+                return this.convert(await this.parseTarball(reader));
+            } finally {
+                // Stops reading the file if parsing ended early.
+                reader.reader.cancel().catch(() => { });
+            }
+        }
+
+        async parseTarball(reader) {
+            const files = {};
+            const decoder = new TextDecoder();
+            let header;
+            while ((header = await reader.readHeader())) {
+                const name = decoder.decode(header.subarray(0, 100)).replace(/\0/g, '').trim();
+                const size = this.parseSize(header.subarray(124, 136));
+                if (isNaN(size)) break; // Zero block: end of archive
+
+                if (size > 0) {
+                    const writer = new BlobWriter();
+                    await reader.read(size, chunk => writer.write(chunk));
+                    const blob = await writer.finish();
+                    // Paths are tiny, and needed to name the other files
+                    files[name] = name.endsWith('/pathname') ? await blob.text() : blob;
+                }
+
+                // Entries are padded to a multiple of 512 bytes
+                await reader.read((512 - size % 512) % 512, () => { });
+            }
+            return files;
+        }
+
+        parseSize(field) {
+            // Sizes of 8 GB and up do not fit in octal digits and are stored in binary,
+            // which is marked by the highest bit
+            if (field[0] & 0x80) {
+                return field.subarray(1).reduce((size, byte) => size * 256 + byte, field[0] & 0x7f);
+            }
+            return parseInt(new TextDecoder().decode(field).trim(), 8);
         }
 
         convert(files) {
@@ -181,8 +309,7 @@ document.addEventListener('DOMContentLoaded', () => {
             const directories = Object.keys(files).filter(f => f.endsWith('/pathname'));
             for (const dir of directories) {
                 const basePath = dir.replace('/pathname', '');
-                const pathContent = new TextDecoder().decode(files[dir]);
-                const newPath = pathContent.split('\n')[0].trim();
+                const newPath = files[dir].split('\n')[0].trim();
                 if (!newPath) continue;
 
                 const assetPath = `${basePath}/asset`;
@@ -194,6 +321,124 @@ document.addEventListener('DOMContentLoaded', () => {
                 else if (files[metaPath2]) convertedFiles[`${newPath}.meta`] = files[metaPath2];
             }
             return convertedFiles;
+        }
+    }
+
+    // Builds a ZIP as a Blob. Switches to ZIP64 where the classic format runs out:
+    // 4 GB per file or archive, 65535 files.
+    class ZipBuilder {
+        constructor() {
+            this.parts = [];
+            this.centralParts = [];
+            this.offset = 0;
+            this.count = 0;
+
+            const now = new Date();
+            this.dosTime = (now.getHours() << 11) | (now.getMinutes() << 5) | (now.getSeconds() >> 1);
+            this.dosDate = ((now.getFullYear() - 1980) << 9) | ((now.getMonth() + 1) << 5) | now.getDate();
+        }
+
+        // Little-endian fields, each given as [byteCount, value]
+        static bytes(...fields) {
+            const result = new Uint8Array(fields.reduce((sum, [length]) => sum + length, 0));
+            let pos = 0;
+            for (let [length, value] of fields) {
+                while (length-- > 0) {
+                    result[pos++] = value % 256;
+                    value = Math.floor(value / 256);
+                }
+            }
+            return result;
+        }
+
+        // Compresses to gzip, which is raw deflate data (what ZIP needs) between a 10-byte header
+        // and a trailer with the CRC-32, so the browser computes the checksum for us.
+        async deflate(blob, onBytes) {
+            const counter = new TransformStream({
+                transform(chunk, controller) {
+                    onBytes(chunk.length);
+                    controller.enqueue(chunk);
+                }
+            });
+            const reader = blob.stream()
+                .pipeThrough(counter)
+                .pipeThrough(new CompressionStream('gzip'))
+                .getReader();
+            const writer = new BlobWriter();
+            for (;;) {
+                const { done, value } = await reader.read();
+                if (done) break;
+                await writer.write(value);
+            }
+            const gzip = await writer.finish();
+            const flags = new Uint8Array(await gzip.slice(3, 4).arrayBuffer())[0];
+            if (flags !== 0) throw new Error('Unexpected gzip header');
+            const trailer = new DataView(await gzip.slice(-8).arrayBuffer());
+            return { data: gzip.slice(10, -8), crc: trailer.getUint32(0, true) };
+        }
+
+        async add(name, blob, onBytes) {
+            const MAX32 = 0xFFFFFFFF;
+            const { bytes } = ZipBuilder;
+            const { data, crc } = await this.deflate(blob, onBytes);
+            const nameBytes = new TextEncoder().encode(name);
+
+            const bigSize = blob.size >= MAX32 || data.size >= MAX32;
+            const bigOffset = this.offset >= MAX32;
+            const sizes64 = bigSize ? [[8, blob.size], [8, data.size]] : [];
+            const offset64 = bigOffset ? [[8, this.offset]] : [];
+            const extra = fields => fields.length
+                ? bytes([2, 0x0001], [2, fields.length * 8], ...fields)
+                : new Uint8Array(0);
+            const localExtra = extra(sizes64);
+            const centralExtra = extra([...sizes64, ...offset64]);
+
+            const common = extraLength => [
+                [2, bigSize || bigOffset ? 45 : 20], // Version needed
+                [2, 0x0800],                         // UTF-8 names
+                [2, 8],                              // Deflate
+                [2, this.dosTime],
+                [2, this.dosDate],
+                [4, crc],
+                [4, bigSize ? MAX32 : data.size],
+                [4, bigSize ? MAX32 : blob.size],
+                [2, nameBytes.length],
+                [2, extraLength]
+            ];
+
+            const local = bytes([4, 0x04034b50], ...common(localExtra.length));
+            this.centralParts.push(
+                bytes(
+                    [4, 0x02014b50], [2, 45], ...common(centralExtra.length),
+                    [2, 0], [2, 0], [2, 0], [4, 0], // Comment, disk, attributes
+                    [4, bigOffset ? MAX32 : this.offset]
+                ),
+                nameBytes, centralExtra
+            );
+            this.parts.push(local, nameBytes, localExtra, data);
+            this.offset += local.length + nameBytes.length + localExtra.length + data.size;
+            this.count++;
+        }
+
+        finish() {
+            const { bytes } = ZipBuilder;
+            const central = new Blob(this.centralParts);
+            const end = [];
+            if (this.count >= 0xFFFF || this.offset >= 0xFFFFFFFF || central.size >= 0xFFFFFFFF) {
+                end.push(
+                    bytes(
+                        [4, 0x06064b50], [8, 44], [2, 45], [2, 45], [4, 0], [4, 0],
+                        [8, this.count], [8, this.count], [8, central.size], [8, this.offset]
+                    ),
+                    bytes([4, 0x07064b50], [4, 0], [8, this.offset + central.size], [4, 1])
+                );
+            }
+            const count16 = Math.min(this.count, 0xFFFF);
+            end.push(bytes(
+                [4, 0x06054b50], [2, 0], [2, 0], [2, count16], [2, count16],
+                [4, Math.min(central.size, 0xFFFFFFFF)], [4, Math.min(this.offset, 0xFFFFFFFF)], [2, 0]
+            ));
+            return new Blob([...this.parts, central, ...end], { type: 'application/zip' });
         }
     }
 
@@ -220,7 +465,9 @@ document.addEventListener('DOMContentLoaded', () => {
     });
     dropZone.addEventListener('click', () => fileInput.click());
     fileInput.addEventListener('change', async (e) => {
-        if (e.target.files.length > 0) await processUnityPackage(e.target.files[0]);
+        const file = e.target.files[0];
+        if (file) await processUnityPackage(file);
+        fileInput.value = ''; // Allow choosing the same file again
     });
 
     [excludeMetaCheckbox, categorizeByExtensionCheckbox, maintainStructureCheckbox, showFileSizeCheckbox, showPngGridCheckbox, checkerboardBgCheckbox].forEach(cb => {
@@ -259,10 +506,31 @@ document.addEventListener('DOMContentLoaded', () => {
     });
 
     // --- Processing ---
-    async function processUnityPackage(file) {
+    // Runs one long operation at a time, showing its progress and any error.
+    async function runTask(labelKey, task) {
+        if (taskRunning) return;
+        taskRunning = true;
+        const showProgress = (fraction) => {
+            const percent = Math.min(100, Math.floor(fraction * 100));
+            const text = translations[currentLanguage][labelKey].replace('{0}', percent);
+            if (progressBar.textContent !== text) progressBar.textContent = text;
+        };
+        showProgress(0);
+        progressBar.classList.add('visible');
         try {
-            const arrayBuffer = await file.arrayBuffer();
-            extractedFiles = await extractor.extract(arrayBuffer);
+            await task(showProgress);
+        } catch (error) {
+            console.error(error);
+            alert(`${translations[currentLanguage].errorMessage}\n${error.message}`);
+        } finally {
+            progressBar.classList.remove('visible');
+            taskRunning = false;
+        }
+    }
+
+    function processUnityPackage(file) {
+        return runTask('unpacking', async (onProgress) => {
+            extractedFiles = await extractor.extract(file, onProgress);
             selectedPaths.clear();
             updateSelectionUI();
 
@@ -271,10 +539,7 @@ document.addEventListener('DOMContentLoaded', () => {
 
             displayExtractedFiles(extractedFiles);
             downloadAllBtn.style.display = 'block';
-        } catch (error) {
-            console.error(error);
-            alert(translations[currentLanguage].errorMessage);
-        }
+        });
     }
 
     function toggleFileSelection(path, forceState = null) {
@@ -324,6 +589,10 @@ document.addEventListener('DOMContentLoaded', () => {
     function displayExtractedFiles(files) {
         fileList.innerHTML = '';
         pngGrid.innerHTML = '';
+
+        // Release previous URLs: each one keeps its file's data stored
+        activeObjectUrls.forEach(url => URL.revokeObjectURL(url));
+        activeObjectUrls = [];
 
         if (!files || Object.keys(files).length === 0) return;
 
@@ -411,6 +680,7 @@ document.addEventListener('DOMContentLoaded', () => {
         const a = document.createElement('a');
         const blob = new Blob([content], { type: 'application/octet-stream' });
         const url = URL.createObjectURL(blob);
+        activeObjectUrls.push(url);
         a.href = url;
         a.textContent = maintainStructureCheckbox.checked ? path : path.split('/').pop();
         a.download = a.textContent;
@@ -427,12 +697,6 @@ document.addEventListener('DOMContentLoaded', () => {
     }
 
     function updatePngGrid(categorizedFiles) {
-        // Cleanup previous URLs to prevent memory leaks
-        if (activeObjectUrls.length > 0) {
-            activeObjectUrls.forEach(url => URL.revokeObjectURL(url));
-            activeObjectUrls = [];
-        }
-
         const imageFiles = [];
         ['png', 'jpg', 'jpeg', 'gif', 'bmp'].forEach(ext => {
             if (categorizedFiles[ext]) {
@@ -451,8 +715,8 @@ document.addEventListener('DOMContentLoaded', () => {
         imageFiles.sort((a, b) => {
             const pathA = a.path.split('/').pop().toLowerCase();
             const pathB = b.path.split('/').pop().toLowerCase();
-            const sizeA = a.content.length;
-            const sizeB = b.content.length;
+            const sizeA = a.content.size;
+            const sizeB = b.content.size;
 
             switch (sortOrder) {
                 case 'name_desc': return pathB.localeCompare(pathA);
@@ -523,7 +787,7 @@ document.addEventListener('DOMContentLoaded', () => {
             // File Size & Type Info
             const info = document.createElement('div');
             info.className = 'png-info';
-            info.textContent = formatFileSize(file.content.length);
+            info.textContent = formatFileSize(file.content.size);
             node.appendChild(info);
 
             // Click behavior: Shift, Drag, Click
@@ -592,43 +856,58 @@ document.addEventListener('DOMContentLoaded', () => {
     }
 
     // --- Downloads ---
-    async function downloadCategory(extension, files) {
-        const zipObj = {};
-        files.forEach(file => {
-            const name = maintainStructureCheckbox.checked ? file.path : file.path.split('/').pop();
-            zipObj[name] = file.content;
-        });
-        downloadZip(zipObj, `${extension}_files.zip`);
+    function downloadCategory(extension, files) {
+        return downloadZip(files, `${extension}_files.zip`);
     }
 
-    async function downloadAll() {
-        const zipObj = {};
-        for (const [path, content] of Object.entries(extractedFiles)) {
-            if (excludeMetaCheckbox.checked && path.endsWith('.meta')) continue;
-            const name = maintainStructureCheckbox.checked ? path : path.split('/').pop();
-            zipObj[name] = content;
+    function downloadAll() {
+        const files = Object.entries(extractedFiles)
+            .filter(([path]) => !(excludeMetaCheckbox.checked && path.endsWith('.meta')))
+            .map(([path, content]) => ({ path, content }));
+        return downloadZip(files, 'all_files.zip');
+    }
+
+    function downloadSelected() {
+        const files = Object.entries(extractedFiles)
+            .filter(([path]) => selectedPaths.has(path))
+            .map(([path, content]) => ({ path, content }));
+        if (files.length > 0) return downloadZip(files, 'selected_files.zip');
+    }
+
+    // Without the folder structure, files from different folders can share a name.
+    // Number the repeats, so that none of them is lost. Windows ignores case in names.
+    function uniqueName(name, usedNames) {
+        const [, stem, extension] = name.match(/^(.*?)((?:\.[^./]+)?(?:\.meta)?)$/s);
+        let result = name;
+        for (let i = 2; usedNames.has(result.toLowerCase()); i++) {
+            result = `${stem} (${i})${extension}`;
         }
-        downloadZip(zipObj, 'all_files.zip');
+        usedNames.add(result.toLowerCase());
+        return result;
     }
 
-    async function downloadSelected() {
-        if (selectedPaths.size === 0) return;
-        const zipObj = {};
-        for (const [path, content] of Object.entries(extractedFiles)) {
-            if (selectedPaths.has(path)) {
-                const name = maintainStructureCheckbox.checked ? path : path.split('/').pop();
-                zipObj[name] = content;
+    function downloadZip(files, filename) {
+        return runTask('zipping', async (onProgress) => {
+            const maintainStructure = maintainStructureCheckbox.checked;
+            const total = files.reduce((sum, file) => sum + file.content.size, 0);
+            const usedNames = new Set();
+            const zip = new ZipBuilder();
+            let bytesDone = 0;
+            for (const { path, content } of files) {
+                const name = maintainStructure ? path : path.split('/').pop();
+                await zip.add(uniqueName(name, usedNames), content, count => {
+                    bytesDone += count;
+                    onProgress(bytesDone / total);
+                });
             }
-        }
-        downloadZip(zipObj, 'selected_files.zip');
-    }
 
-    function downloadZip(filesObj, filename) {
-        if (typeof fflate === 'undefined') return alert('Error: Library missing');
-        const content = new Blob([fflate.zipSync(filesObj)]);
-        const link = document.createElement('a');
-        link.href = URL.createObjectURL(content);
-        link.download = filename;
-        link.click();
+            const link = document.createElement('a');
+            const url = URL.createObjectURL(zip.finish());
+            link.href = url;
+            link.download = filename;
+            link.click();
+            // The download has long started by then; release the archive's storage
+            setTimeout(() => URL.revokeObjectURL(url), 60000);
+        });
     }
 });
