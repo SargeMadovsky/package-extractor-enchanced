@@ -96,6 +96,7 @@ document.addEventListener('DOMContentLoaded', () => {
     };
 
     let extractedFiles = {};
+    let packageName = ''; // Name of the open package, without its extension
     let activeObjectUrls = [];
     let selectedPaths = new Set();
     let taskRunning = false;
@@ -531,6 +532,7 @@ document.addEventListener('DOMContentLoaded', () => {
     function processUnityPackage(file) {
         return runTask('unpacking', async (onProgress) => {
             extractedFiles = await extractor.extract(file, onProgress);
+            packageName = file.name.replace(/\.unitypackage$/i, '');
             selectedPaths.clear();
             updateSelectionUI();
 
@@ -864,7 +866,7 @@ document.addEventListener('DOMContentLoaded', () => {
         const files = Object.entries(extractedFiles)
             .filter(([path]) => !(excludeMetaCheckbox.checked && path.endsWith('.meta')))
             .map(([path, content]) => ({ path, content }));
-        return downloadZip(files, 'all_files.zip');
+        return downloadZip(files, `${packageName}.zip`);
     }
 
     function downloadSelected() {
